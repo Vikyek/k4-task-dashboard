@@ -312,15 +312,40 @@ cmd_status() {
         json_mode="1"
     fi
 
+    local rem_bool="false"
+    local target_host="localhost"
+    if is_remote; then
+        rem_bool="true"
+        target_host="${K4_DASHBOARD_HOST:-${SSH_HOST:-$HTTP_HOST}}"
+    fi
+
     if is_remote; then
         local remote_json=""
         if remote_json="$(curl -s -f --max-time 1.5 "${BASE_URL}/status" 2>/dev/null)" && [[ -n "$remote_json" ]]; then
-            # Sync & overlay local Timewarrior status if local Timewarrior exists
-            if command -v timew >/dev/null 2>&1; then
-                remote_json="$(/usr/bin/python3 - "$remote_json" "$BASE_URL" <<'PY'
+            /usr/bin/python3 - "$remote_json" "$BASE_URL" "$target_host" "$HTTP_HOST" "$rem_bool" "$json_mode" <<'PY'
 import json, sys, subprocess, urllib.request, urllib.parse, datetime as dt
-data = json.loads(sys.argv[1])
-base_url = sys.argv[2]
+from pathlib import Path
+
+raw_json, base_url, target_host, http_host, rem_bool, json_mode = sys.argv[1:7]
+data = json.loads(raw_json)
+
+def get_sync_server():
+    taskrc = Path.home() / ".taskrc"
+    if taskrc.is_file():
+        for line in taskrc.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("sync.server.url="):
+                val = line.split("=", 1)[1].strip()
+                parsed = urllib.parse.urlparse(val)
+                host_net = parsed.netloc or val.replace("http://", "").replace("https://", "")
+                if ":" in host_net:
+                    h, p = host_net.split(":", 1)
+                    h_clean = h.replace(".local", "")
+                    return f"{h_clean} (:{p})"
+                return host_net
+    return "MG314 (:10222)"
+
+# Sync & overlay local Timewarrior status if local Timewarrior exists
 try:
     res = subprocess.run(["timew", "export", ":day"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.2, check=False)
     if res.returncode == 0 and res.stdout.strip():
@@ -375,33 +400,24 @@ try:
         pass
 except Exception:
     pass
-print(json.dumps(data, ensure_ascii=False))
+
+data["host"] = target_host
+data["http_host"] = http_host
+data["is_remote"] = (rem_bool == "true")
+data["sync_server"] = get_sync_server()
+
+if json_mode == "1":
+    print(json.dumps(data, ensure_ascii=False))
+else:
+    print(f"Host: {data['host']}")
+    print(f"Sync Server: {data['sync_server']}")
+    print(f"Service: {data.get('state', 'running')} (port {data.get('port', 8765)})")
+    print(f"Rotation: {data.get('rotation', 0)}°")
+    print(f"Pending tasks: {data.get('pending', 0)}")
+    print(f"Timewarrior: {data.get('timew_active', '')}")
+    print(f"Last render: {data.get('renderedAt', 'never')}")
 PY
-)"
-            fi
-            if [[ "$json_mode" == "1" ]]; then
-                echo "$remote_json"
-                return 0
-            else
-                /usr/bin/python3 - "$remote_json" "$HTTP_HOST" <<'PY'
-import json, sys
-data = json.loads(sys.argv[1])
-host = sys.argv[2]
-state = data.get("state", "running")
-port = data.get("port", 8765)
-rot = data.get("rotation", 0)
-pending = data.get("pending", 0)
-timew = data.get("timew_active", "")
-rendered = data.get("renderedAt", "never")
-print(f"Host: {host}")
-print(f"Service: {state} (port {port})")
-print(f"Rotation: {rot}°")
-print(f"Pending tasks: {pending}")
-print(f"Timewarrior: {timew}")
-print(f"Last render: {rendered}")
-PY
-                return 0
-            fi
+            return 0
         fi
 
         # Remote server is stopped or unreachable over HTTP
@@ -412,17 +428,40 @@ PY
             state="running"
         fi
 
-        /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" "$HTTP_HOST" <<'PY'
-import json, sys
+        /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" "$target_host" "$HTTP_HOST" "$rem_bool" <<'PY'
+import json, sys, urllib.parse
 from pathlib import Path
-host_dir, png_path, port_s, active_s, state, json_mode, host = sys.argv[1:8]
+host_dir, png_path, port_s, active_s, state, json_mode, target_host, http_host, rem_bool = sys.argv[1:10]
 sys.path.insert(0, host_dir)
 import render_dashboard as rd
 payload = rd.get_status_dict(int(port_s), Path(png_path), active=(active_s == "true"), state=state)
+
+def get_sync_server():
+    taskrc = Path.home() / ".taskrc"
+    if taskrc.is_file():
+        for line in taskrc.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("sync.server.url="):
+                val = line.split("=", 1)[1].strip()
+                parsed = urllib.parse.urlparse(val)
+                host_net = parsed.netloc or val.replace("http://", "").replace("https://", "")
+                if ":" in host_net:
+                    h, p = host_net.split(":", 1)
+                    h_clean = h.replace(".local", "")
+                    return f"{h_clean} (:{p})"
+                return host_net
+    return "MG314 (:10222)"
+
+payload["host"] = target_host
+payload["http_host"] = http_host
+payload["is_remote"] = (rem_bool == "true")
+payload["sync_server"] = get_sync_server()
+
 if json_mode == "1":
     print(json.dumps(payload, ensure_ascii=False))
 else:
-    print(f"Host: {host}")
+    print(f"Host: {payload['host']}")
+    print(f"Sync Server: {payload['sync_server']}")
     print(f"Service: {state} (port {port_s})")
     print(f"Rotation: {payload.get('rotation', 0)}°")
     print(f"Pending tasks: {payload.get('pending', 0)}")
@@ -440,15 +479,39 @@ PY
     fi
 
     /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" <<'PY'
-import json, sys
+import json, sys, urllib.parse
 from pathlib import Path
 host_dir, png_path, port_s, active_s, state, json_mode = sys.argv[1:7]
 sys.path.insert(0, host_dir)
 import render_dashboard as rd
 payload = rd.get_status_dict(int(port_s), Path(png_path), active=(active_s == "true"), state=state)
+
+def get_sync_server():
+    taskrc = Path.home() / ".taskrc"
+    if taskrc.is_file():
+        for line in taskrc.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("sync.server.url="):
+                val = line.split("=", 1)[1].strip()
+                parsed = urllib.parse.urlparse(val)
+                host_net = parsed.netloc or val.replace("http://", "").replace("https://", "")
+                if ":" in host_net:
+                    h, p = host_net.split(":", 1)
+                    h_clean = h.replace(".local", "")
+                    return f"{h_clean} (:{p})"
+                return host_net
+    return "MG314 (:10222)"
+
+payload["host"] = "localhost"
+payload["http_host"] = "localhost"
+payload["is_remote"] = False
+payload["sync_server"] = get_sync_server()
+
 if json_mode == "1":
     print(json.dumps(payload, ensure_ascii=False))
 else:
+    print(f"Host: {payload['host']}")
+    print(f"Sync Server: {payload['sync_server']}")
     print(f"Service: {state} (port {port_s})")
     print(f"Rotation: {payload.get('rotation', 0)}°")
     print(f"Pending tasks: {payload.get('pending', 0)}")
