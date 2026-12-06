@@ -40,18 +40,26 @@ STATE_PATH = Path(__file__).resolve().parent / "state.json"
 
 FONT_CANDIDATES_REGULAR = [
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
 ]
 FONT_CANDIDATES_BOLD = [
     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
 ]
 FONT_CANDIDATES_MONO = [
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMonoNL-Bold.ttf",
+    "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Bold.ttf",
     "/usr/share/fonts/TTF/JetBrainsMonoNerdFontPropo-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 ]
 
 MUTATING_COMMANDS = {
@@ -134,6 +142,29 @@ def load_font(candidates: list[str], size: int) -> ImageFont.FreeTypeFont | Imag
             except OSError:
                 continue
     return ImageFont.load_default()
+
+
+_last_sync_ts = [0.0]
+
+
+def sync_taskwarrior(min_interval: float = 3.0, timeout: float = 5.0) -> bool:
+    """Sync Taskwarrior with TaskChampion sync server if configured, debounced."""
+    now = time.monotonic()
+    if now - _last_sync_ts[0] < min_interval:
+        return True
+    try:
+        res = subprocess.run(
+            ["task", "rc.hooks=off", "rc.verbose=nothing", "sync"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        _last_sync_ts[0] = time.monotonic()
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def run_task_export(filter_args: list[str]) -> list[dict[str, Any]]:
@@ -528,10 +559,14 @@ def render_dashboard(
     output_path: Path,
     rotation: int | None = None,
     quiet: bool = False,
+    auto_sync: bool = True,
 ) -> dict[str, int]:
     rot = get_rotation() if rotation is None else int(rotation)
     if rot not in VALID_ROTATIONS:
         raise ValueError(f"Unsupported rotation: {rot}")
+
+    if auto_sync:
+        sync_taskwarrior()
 
     now = dt.datetime.now().astimezone()
     pending = run_task_export(["status:pending"])
@@ -693,6 +728,69 @@ def render_dashboard(
     }
 
 
+def get_status_dict(
+    port: int,
+    output_path: Path,
+    active: bool = True,
+    state: str = "running",
+) -> dict[str, Any]:
+    now = dt.datetime.now().astimezone()
+    rotation = get_rotation()
+    png = Path(output_path)
+    rendered_at = (
+        dt.datetime.fromtimestamp(png.stat().st_mtime).strftime("%H:%M")
+        if png.exists()
+        else "never"
+    )
+
+    try:
+        pending = run_task_export(["status:pending"])
+    except Exception:
+        pending = []
+
+    pending.sort(key=lambda t: (-float(t.get("urgency", 0.0)), int(t.get("id") or 999999)))
+
+    timew_info = get_timew_summary(now)
+    today_str = format_duration(int(timew_info.get("today_seconds", 0)))
+    if not timew_info.get("available"):
+        timew_label = "Timewarrior unavailable"
+    elif timew_info.get("active"):
+        act_dur = format_duration(int(timew_info.get("active_seconds", 0)))
+        lbl = str(timew_info.get("active_label", "tracking"))
+        if len(lbl) > 28:
+            lbl = lbl[:25].rstrip() + "..."
+        timew_label = f"Tracking: {lbl} ({act_dur}) · Today {today_str}"
+    else:
+        timew_label = f"Idle · Today {today_str}"
+
+    top_tasks = []
+    for t in pending[:6]:
+        due_dt = parse_tw_timestamp(t.get("due"))
+        due_label, is_overdue, _ = format_due(due_dt, now)
+        top_tasks.append({
+            "id": int(t.get("id") or 0),
+            "description": str(t.get("description", "")).strip(),
+            "project": str(t.get("project") or ""),
+            "priority": str(t.get("priority") or ""),
+            "active": "start" in t,
+            "urgency": round(float(t.get("urgency", 0.0)), 1),
+            "due": due_label or "",
+            "overdue": bool(is_overdue),
+        })
+
+    return {
+        "status": "ok",
+        "active": active,
+        "state": state,
+        "port": port,
+        "pending": len(pending),
+        "renderedAt": rendered_at,
+        "rotation": rotation,
+        "timew_active": timew_label,
+        "top_tasks": top_tasks,
+    }
+
+
 def resolve_hooks_dir() -> Path:
     res = subprocess.run(
         ["task", "_get", "rc.hooks.location"],
@@ -714,7 +812,7 @@ def resolve_hooks_dir() -> Path:
     return Path(os.path.expanduser(data_loc)) / "hooks"
 
 
-def install_hook(output_path: Path) -> None:
+def install_hook(output_path: Path, remote_host: str = "mg314.local:8765") -> None:
     hooks_dir = resolve_hooks_dir()
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_path = hooks_dir / "on-exit-k4-dashboard.py"
@@ -742,9 +840,16 @@ def main() -> int:
                 sys.executable,
                 "-c",
                 (
-                    "import time, subprocess, sys; "
+                    "import time, subprocess, sys, urllib.request; "
                     "time.sleep(0.15); "
-                    "subprocess.run([sys.executable, {str(renderer_path)!r}, "
+                    "subprocess.run(['task', 'rc.hooks=off', 'rc.verbose=nothing', 'sync'], check=False); "
+                    "try:\\n"
+                    "    urllib.request.urlopen('http://{remote_host}/render', timeout=2)\\n"
+                    "except Exception:\\n"
+                    "    try:\\n"
+                    "        urllib.request.urlopen('http://192.168.48.137:8765/render', timeout=2)\\n"
+                    "    except Exception:\\n"
+                    "        subprocess.run([sys.executable, {str(renderer_path)!r}, "
                     "'--output', {str(output_path)!r}, '--quiet'], check=False)"
                 ),
             ],
@@ -779,6 +884,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     last_render_ts: list[float]
     last_rotation: list[int]
 
+    server_port: int = 8765
+
     def log_message(self, format: str, *args: Any) -> None:
         ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         sys.stderr.write(f"[{ts}] {self.address_string()} - {format % args}\n")
@@ -800,6 +907,32 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(msg)
 
+    def do_POST(self) -> None:
+        self.do_GET()
+
+    def do_HEAD(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path in ("/", "/dashboard.png"):
+            if not self.output_path.exists():
+                with self.render_lock:
+                    render_dashboard(self.output_path, quiet=True)
+            size = self.output_path.stat().st_size if self.output_path.exists() else 0
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        if path == "/health" or path in ("/status", "/api/status"):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
@@ -807,6 +940,78 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/health":
             self._send_json(200, {"status": "ok", "rotation": get_rotation()})
+            return
+
+        if path in ("/status", "/api/status"):
+            with self.render_lock:
+                status_data = get_status_dict(self.server_port, self.output_path, active=True, state="running")
+            self._send_json(200, status_data)
+            return
+
+        if path == "/render":
+            try:
+                with self.render_lock:
+                    sync_taskwarrior(min_interval=0.0)
+                    res = render_dashboard(self.output_path, quiet=True, auto_sync=False)
+                    self.last_render_ts[0] = time.monotonic()
+                    self.last_rotation[0] = res["rotation"]
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "error": str(exc)})
+                return
+            self._send_json(200, {"status": "ok", "rotation": res["rotation"]})
+            return
+
+        if path == "/task/sync":
+            try:
+                with self.render_lock:
+                    sync_taskwarrior(min_interval=0.0)
+                    res = render_dashboard(self.output_path, quiet=True, auto_sync=False)
+                    self.last_render_ts[0] = time.monotonic()
+                    self.last_rotation[0] = res["rotation"]
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "error": str(exc)})
+                return
+            self._send_json(200, {"status": "ok", "rotation": res["rotation"]})
+            return
+
+        if path == "/task/add":
+            text = (params.get("text") or params.get("desc") or [""])[0].strip()
+            if not text:
+                self._send_json(400, {"status": "error", "error": "Missing task text"})
+                return
+            try:
+                import shlex
+                tokens = shlex.split(text)
+                subprocess.run(["task", *tokens], check=True, capture_output=True, text=True)
+                with self.render_lock:
+                    sync_taskwarrior(min_interval=0.0)
+                    render_dashboard(self.output_path, quiet=True, auto_sync=False)
+                    self.last_render_ts[0] = time.monotonic()
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "error": str(exc)})
+                return
+            self._send_json(200, {"status": "ok", "task": text})
+            return
+
+        if path in ("/task/done", "/task/start", "/task/stop"):
+            task_id = (params.get("id") or [""])[0].strip()
+            if not task_id:
+                self._send_json(400, {"status": "error", "error": "Missing task id"})
+                return
+            action = path.split("/")[-1]
+            try:
+                if action == "done":
+                    subprocess.run(["task", "rc.confirmation=off", task_id, "done"], check=True, capture_output=True)
+                else:
+                    subprocess.run(["task", task_id, action], check=True, capture_output=True)
+                with self.render_lock:
+                    sync_taskwarrior(min_interval=0.0)
+                    render_dashboard(self.output_path, quiet=True, auto_sync=False)
+                    self.last_render_ts[0] = time.monotonic()
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "error": str(exc)})
+                return
+            self._send_json(200, {"status": "ok", "action": action, "id": task_id})
             return
 
         if path == "/rotate":
@@ -878,6 +1083,7 @@ def serve(output_path: Path, bind: str, port: int) -> None:
     BoundHandler.render_lock = lock
     BoundHandler.last_render_ts = last_ts
     BoundHandler.last_rotation = last_rot
+    BoundHandler.server_port = port
 
     server = http.server.ThreadingHTTPServer((bind, port), BoundHandler)
     print(f"Serving Kindle 4 dashboard at http://{bind}:{port}/dashboard.png (Ctrl+C to stop)")

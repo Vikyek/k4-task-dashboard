@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 SERVICE="k4-task-dashboard.service"
 REAL_BIN="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_ROOT="$(cd "$(dirname "$REAL_BIN")/.." && pwd)"
@@ -11,11 +11,40 @@ fi
 HOST_DIR="${REPO_ROOT}/host"
 RENDERER="${HOST_DIR}/render_dashboard.py"
 DASHBOARD_PNG="${REPO_ROOT}/dashboard.png"
-PORT=8765
+
+# Remote host & port configuration (overridable via env or ~/.config/k4-task-dashboard/config.env)
+CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/k4-task-dashboard/config.env"
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+fi
+SSH_HOST="${K4_DASHBOARD_HOST:-mg314}"
+PORT="${K4_DASHBOARD_PORT:-8765}"
+
+# Resolve HTTP host (resolves SSH alias to actual mDNS hostname or IP)
+HTTP_HOST="${K4_DASHBOARD_HTTP_HOST:-}"
+if [[ -z "$HTTP_HOST" ]]; then
+    if [[ "$SSH_HOST" == "localhost" || "$SSH_HOST" == "127.0.0.1" ]]; then
+        HTTP_HOST="$SSH_HOST"
+    else
+        resolved="$(ssh -G "$SSH_HOST" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}' || true)"
+        HTTP_HOST="${resolved:-$SSH_HOST}"
+    fi
+fi
+BASE_URL="http://${HTTP_HOST}:${PORT}"
 ICON="accessories-ebook-reader"
 
+is_remote() {
+    local my_host="${HOSTNAME:-$(uname -n 2>/dev/null || cat /etc/hostname 2>/dev/null || echo '')}"
+    [[ "$SSH_HOST" != "localhost" && "$SSH_HOST" != "127.0.0.1" && "$SSH_HOST" != "$my_host" && "$HTTP_HOST" != "$my_host" && -n "$SSH_HOST" ]]
+}
+
 is_active() {
-    systemctl --user is-active --quiet "$SERVICE"
+    if is_remote; then
+        curl -s -f --max-time 1.2 "${BASE_URL}/health" >/dev/null 2>&1
+    else
+        systemctl --user is-active --quiet "$SERVICE"
+    fi
 }
 
 notify() {
@@ -31,13 +60,23 @@ render_quiet() {
 }
 
 cmd_on() {
-    systemctl --user start "$SERVICE"
-    notify "Kindle 4 TaskDash Started" "Serving dashboard on port ${PORT}"
+    if is_remote; then
+        ssh -o ConnectTimeout=3 "$SSH_HOST" systemctl --user start "$SERVICE"
+        notify "Kindle 4 TaskDash Started" "Serving dashboard on ${HTTP_HOST}:${PORT}"
+    else
+        systemctl --user start "$SERVICE"
+        notify "Kindle 4 TaskDash Started" "Serving dashboard on port ${PORT}"
+    fi
 }
 
 cmd_off() {
-    systemctl --user stop "$SERVICE"
-    notify "Kindle 4 TaskDash Stopped" "HTTP server stopped"
+    if is_remote; then
+        ssh -o ConnectTimeout=3 "$SSH_HOST" systemctl --user stop "$SERVICE"
+        notify "Kindle 4 TaskDash Stopped" "HTTP server on ${HTTP_HOST} stopped"
+    else
+        systemctl --user stop "$SERVICE"
+        notify "Kindle 4 TaskDash Stopped" "HTTP server stopped"
+    fi
 }
 
 cmd_toggle() {
@@ -49,8 +88,20 @@ cmd_toggle() {
 }
 
 cmd_render() {
-    render_quiet
-    notify "Kindle 4 TaskDash Rendered" "Updated dashboard.png"
+    if is_remote; then
+        if command -v task >/dev/null 2>&1; then
+            task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
+        fi
+        if is_active; then
+            curl -s -f --max-time 5 "${BASE_URL}/render" >/dev/null 2>&1 || true
+        else
+            ssh -o ConnectTimeout=3 "$SSH_HOST" "python3 ~/Projects/k4-task-dashboard/host/render_dashboard.py --quiet" 2>/dev/null || true
+        fi
+        notify "Kindle 4 TaskDash Rendered" "Updated dashboard on ${HTTP_HOST}"
+    else
+        render_quiet
+        notify "Kindle 4 TaskDash Rendered" "Updated dashboard.png"
+    fi
 }
 
 cmd_rotate() {
@@ -62,20 +113,39 @@ cmd_rotate() {
             exit 2
             ;;
     esac
-    /usr/bin/python3 "$RENDERER" --rotate "$deg" --output "$DASHBOARD_PNG" --quiet
-    local cur
-    cur="$(/usr/bin/python3 "$RENDERER" --get-rotation)"
-    notify "Kindle 4 Orientation" "Rotated dashboard to ${cur}°"
+    if is_remote; then
+        local cur="$deg"
+        if is_active; then
+            local resp
+            resp="$(curl -s -f --max-time 3 "${BASE_URL}/rotate?deg=${deg}" 2>/dev/null || true)"
+            cur="$(echo "$resp" | grep -o '"rotation": *[0-9]*' | grep -o '[0-9]*' || echo "$deg")"
+        else
+            cur="$(ssh -o ConnectTimeout=3 "$SSH_HOST" "python3 ~/Projects/k4-task-dashboard/host/render_dashboard.py --rotate ${deg} --quiet && python3 ~/Projects/k4-task-dashboard/host/render_dashboard.py --get-rotation" 2>/dev/null || echo "$deg")"
+        fi
+        notify "Kindle 4 Orientation" "Rotated dashboard to ${cur}°"
+    else
+        /usr/bin/python3 "$RENDERER" --rotate "$deg" --output "$DASHBOARD_PNG" --quiet
+        local cur
+        cur="$(/usr/bin/python3 "$RENDERER" --get-rotation)"
+        notify "Kindle 4 Orientation" "Rotated dashboard to ${cur}°"
+    fi
 }
 
 cmd_preview() {
+    if is_remote; then
+        if is_active; then
+            curl -s -f --max-time 5 "${BASE_URL}/dashboard.png" -o "$DASHBOARD_PNG" 2>/dev/null || true
+        else
+            scp -q -o ConnectTimeout=3 "${SSH_HOST}:~/Projects/k4-task-dashboard/dashboard.png" "$DASHBOARD_PNG" 2>/dev/null || true
+        fi
+    fi
     if [[ ! -f "$DASHBOARD_PNG" ]]; then
         render_quiet
     fi
-    if command -v xdg-open >/dev/null 2>&1; then
-        nohup xdg-open "$DASHBOARD_PNG" >/dev/null 2>&1 &
-    elif command -v swayimg >/dev/null 2>&1; then
+    if command -v swayimg >/dev/null 2>&1; then
         nohup swayimg "$DASHBOARD_PNG" >/dev/null 2>&1 &
+    elif command -v xdg-open >/dev/null 2>&1; then
+        nohup xdg-open "$DASHBOARD_PNG" >/dev/null 2>&1 &
     else
         echo "No image viewer found for $DASHBOARD_PNG" >&2
         exit 1
@@ -96,7 +166,14 @@ if not tokens:
 res = subprocess.run(["task", "add", *tokens], check=False)
 raise SystemExit(res.returncode)
 PY
-    render_quiet
+    if is_remote; then
+        task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
+        if is_active; then
+            curl -s -f --max-time 3 "${BASE_URL}/render" >/dev/null 2>&1 || true
+        fi
+    else
+        render_quiet
+    fi
     notify "Task Added" "$*"
 }
 
@@ -107,7 +184,14 @@ cmd_done() {
         exit 2
     fi
     task rc.confirmation=off "$id" done
-    render_quiet
+    if is_remote; then
+        task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
+        if is_active; then
+            curl -s -f --max-time 3 "${BASE_URL}/render" >/dev/null 2>&1 || true
+        fi
+    else
+        render_quiet
+    fi
     notify "Task Completed" "Marked task #${id} done"
 }
 
@@ -118,7 +202,14 @@ cmd_start_task() {
         exit 2
     fi
     task "$id" start
-    render_quiet
+    if is_remote; then
+        task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
+        if is_active; then
+            curl -s -f --max-time 3 "${BASE_URL}/render" >/dev/null 2>&1 || true
+        fi
+    else
+        render_quiet
+    fi
     notify "Timer Started" "Tracking task #${id}"
 }
 
@@ -129,7 +220,14 @@ cmd_stop_task() {
         exit 2
     fi
     task "$id" stop
-    render_quiet
+    if is_remote; then
+        task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
+        if is_active; then
+            curl -s -f --max-time 3 "${BASE_URL}/render" >/dev/null 2>&1 || true
+        fi
+    else
+        render_quiet
+    fi
     notify "Timer Stopped" "Paused task #${id}"
 }
 
@@ -181,6 +279,67 @@ cmd_bugwarrior_pull() {
 }
 
 cmd_status() {
+    local json_mode="0"
+    if [[ "${1:-}" == "--json" ]]; then
+        json_mode="1"
+    fi
+
+    if is_remote; then
+        local remote_json=""
+        if remote_json="$(curl -s -f --max-time 1.5 "${BASE_URL}/status" 2>/dev/null)" && [[ -n "$remote_json" ]]; then
+            if [[ "$json_mode" == "1" ]]; then
+                echo "$remote_json"
+                return 0
+            else
+                /usr/bin/python3 - "$remote_json" "$HTTP_HOST" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+host = sys.argv[2]
+state = data.get("state", "running")
+port = data.get("port", 8765)
+rot = data.get("rotation", 0)
+pending = data.get("pending", 0)
+timew = data.get("timew_active", "")
+rendered = data.get("renderedAt", "never")
+print(f"Host: {host}")
+print(f"Service: {state} (port {port})")
+print(f"Rotation: {rot}°")
+print(f"Pending tasks: {pending}")
+print(f"Timewarrior: {timew}")
+print(f"Last render: {rendered}")
+PY
+                return 0
+            fi
+        fi
+
+        # Remote server is stopped or unreachable over HTTP
+        local active="false"
+        local state="stopped"
+        if ssh -o ConnectTimeout=2 -o BatchMode=yes "$SSH_HOST" "systemctl --user is-active --quiet $SERVICE" 2>/dev/null; then
+            active="true"
+            state="running"
+        fi
+
+        /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" "$HTTP_HOST" <<'PY'
+import json, sys
+from pathlib import Path
+host_dir, png_path, port_s, active_s, state, json_mode, host = sys.argv[1:8]
+sys.path.insert(0, host_dir)
+import render_dashboard as rd
+payload = rd.get_status_dict(int(port_s), Path(png_path), active=(active_s == "true"), state=state)
+if json_mode == "1":
+    print(json.dumps(payload, ensure_ascii=False))
+else:
+    print(f"Host: {host}")
+    print(f"Service: {state} (port {port_s})")
+    print(f"Rotation: {payload.get('rotation', 0)}°")
+    print(f"Pending tasks: {payload.get('pending', 0)}")
+    print(f"Timewarrior: {payload.get('timew_active', '')}")
+    print(f"Last render: {payload.get('renderedAt', 'never')}")
+PY
+        return 0
+    fi
+
     local active="false"
     local state="stopped"
     if is_active; then
@@ -188,80 +347,21 @@ cmd_status() {
         state="running"
     fi
 
-    local json_mode="0"
-    if [[ "${1:-}" == "--json" ]]; then
-        json_mode="1"
-    fi
-
     /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" <<'PY'
-import datetime as dt
-import json
-import sys
+import json, sys
 from pathlib import Path
-
 host_dir, png_path, port_s, active_s, state, json_mode = sys.argv[1:7]
 sys.path.insert(0, host_dir)
-import render_dashboard as rd  # noqa: E402
-
-now = dt.datetime.now().astimezone()
-rotation = rd.get_rotation()
-
-png = Path(png_path)
-rendered_at = dt.datetime.fromtimestamp(png.stat().st_mtime).strftime("%H:%M") if png.exists() else "never"
-
-try:
-    pending = rd.run_task_export(["status:pending"])
-except Exception:
-    pending = []
-
-pending.sort(key=lambda t: (-float(t.get("urgency", 0.0)), int(t.get("id") or 999999)))
-
-timew_info = rd.get_timew_summary(now)
-today_str = rd.format_duration(int(timew_info.get("today_seconds", 0)))
-if not timew_info.get("available"):
-    timew_label = "Timewarrior unavailable"
-elif timew_info.get("active"):
-    act_dur = rd.format_duration(int(timew_info.get("active_seconds", 0)))
-    lbl = str(timew_info.get("active_label", "tracking"))
-    if len(lbl) > 28:
-        lbl = lbl[:25].rstrip() + "..."
-    timew_label = f"Tracking: {lbl} ({act_dur}) · Today {today_str}"
-else:
-    timew_label = f"Idle · Today {today_str}"
-
-top_tasks = []
-for t in pending[:6]:
-    due_dt = rd.parse_tw_timestamp(t.get("due"))
-    due_label, is_overdue, _ = rd.format_due(due_dt, now)
-    top_tasks.append({
-        "id": int(t.get("id") or 0),
-        "description": str(t.get("description", "")).strip(),
-        "project": str(t.get("project") or ""),
-        "priority": str(t.get("priority") or ""),
-        "active": "start" in t,
-        "urgency": round(float(t.get("urgency", 0.0)), 1),
-        "due": due_label or "",
-        "overdue": bool(is_overdue),
-    })
-
+import render_dashboard as rd
+payload = rd.get_status_dict(int(port_s), Path(png_path), active=(active_s == "true"), state=state)
 if json_mode == "1":
-    payload = {
-        "active": active_s == "true",
-        "state": state,
-        "port": int(port_s),
-        "pending": len(pending),
-        "renderedAt": rendered_at,
-        "rotation": rotation,
-        "timew_active": timew_label,
-        "top_tasks": top_tasks,
-    }
     print(json.dumps(payload, ensure_ascii=False))
 else:
     print(f"Service: {state} (port {port_s})")
-    print(f"Rotation: {rotation}°")
-    print(f"Pending tasks: {len(pending)}")
-    print(f"Timewarrior: {timew_label}")
-    print(f"Last render: {rendered_at}")
+    print(f"Rotation: {payload.get('rotation', 0)}°")
+    print(f"Pending tasks: {payload.get('pending', 0)}")
+    print(f"Timewarrior: {payload.get('timew_active', '')}")
+    print(f"Last render: {payload.get('renderedAt', 'never')}")
 PY
 }
 

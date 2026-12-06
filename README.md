@@ -14,19 +14,29 @@ Tuned specifically for the Kindle 4's 600×800 167 PPI Pearl E-Ink display (`8-b
 
 ```mermaid
 flowchart TD
-    subgraph Host ["Linux Host (Vinux)"]
-        TW["Taskwarrior + Timewarrior"] -->|Mutations| Hook["Taskwarrior Hook\n(~/.task/hooks/on-exit-k4-dashboard.py)"]
-        Hook -->|Async / Detached| Renderer["Host Renderer\n(host/render_dashboard.py)"]
+    subgraph Desktop ["Desktop Client (Vinux)"]
+        TW_Local["Taskwarrior + Timewarrior"] -->|Mutations| Hook["Taskwarrior Hook\n(~/.task/hooks/on-exit-k4-dashboard.py)"]
+        Hook -->|Background Sync| TWSyncLocal["task sync"]
+        Hook -->|HTTP Ping /render| HTTPServer
+        
+        CTL["CLI Controller\n(k4-task-dashboard-ctl)"] -->|HTTP API /status /render /rotate| HTTPServer
+        CTL -->|SSH Control on/off| Systemd
+        
+        Caelestia["Quickshell / Caelestia\n(modules/bar/components/KindleStore.qml)"] -->|status --json| CTL
+    end
+
+    subgraph Server ["Server Host (MG314 Raspberry Pi)"]
+        TCS["TaskChampion Sync Server\n(Podman container :10222)"] <-->|Sync Protocol| TWSyncLocal
+        TCS <-->|Sync Protocol :10222| TWSyncServer["task sync (local)"]
+        
+        TWSyncServer --> TW_Server["Taskwarrior DB (~/.task)"]
+        TW_Server --> Renderer["Dashboard Renderer\n(host/render_dashboard.py)"]
         Renderer -->|Outputs 600x800 L-mode| Img["dashboard.png"]
         
-        Systemd["systemd user service\n(k4-task-dashboard.service)"] -->|Runs --serve --port 8765| HTTPServer["HTTP Daemon\n(render_dashboard.py)"]
+        Systemd["systemd user service\n(k4-task-dashboard.service)"] -->|Runs --serve --port 8765| HTTPServer["HTTP Daemon :8765\n(render_dashboard.py)"]
         HTTPServer -.->|Reads / Refreshes| Img
-        
-        CTL["CLI Controller\n(k4-task-dashboard-ctl)"] -->|Controls| Systemd
-        CTL -->|Triggers| Renderer
-        CTL -->|Rotates 0/90/180/270| State["host/state.json"]
-        
-        Caelestia["Quickshell / Caelestia\n(modules/bar/components/KindleStore.qml)"] -->|IPC / JSON| CTL
+        HTTPServer -->|Triggers| Renderer
+        Renderer --> State["host/state.json"]
     end
 
     subgraph Kindle ["Kindle 4 Non-Touch (FW 4.1.x)"]
@@ -207,9 +217,9 @@ k4-task-dashboard-ctl tui
    ```bash
    cp -r ~/Projects/k4-task-dashboard/kindle/extensions/taskdash /run/media/$USER/Kindle/extensions/
    ```
-3. Edit `/mnt/us/extensions/taskdash/config.sh` to match your host computer's LAN IP address:
+3. Edit `/mnt/us/extensions/taskdash/config.sh` to match MG314's LAN IP address:
    ```bash
-   HOST_IP="10.247.93.244"   # Set to your PC's Wi-Fi IP
+   HOST_IP="192.168.48.137"   # Set to MG314 Raspberry Pi IP (or your host IP)
    HOST_PORT="8765"
    ```
 4. Eject the Kindle USB volume.

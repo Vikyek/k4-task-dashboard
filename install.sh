@@ -25,6 +25,8 @@ Usage: $(basename "$0") [options]
 
 Options:
   --all            Install CLI binary, systemd service, task hook, and Caelestia files (default)
+  --client         Install CLI binary, task hook, and Caelestia files (for client/desktop syncing with remote server)
+  --server         Install systemd service and CLI binary (for dashboard host server like MG314)
   --bin-only       Only install CLI controller to ~/.local/bin
   --service-only   Only install systemd user service to ~/.config/systemd/user
   --hook-only      Only install Taskwarrior on-exit hook to ~/.task/hooks
@@ -101,6 +103,8 @@ MODE="all"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --all) MODE="all"; shift ;;
+        --client) MODE="client"; shift ;;
+        --server) MODE="server"; shift ;;
         --bin-only) MODE="bin"; shift ;;
         --service-only) MODE="service"; shift ;;
         --hook-only) MODE="hook"; shift ;;
@@ -119,6 +123,19 @@ case "$MODE" in
         install_hook
         install_caelestia
         echo "🎉 k4-task-dashboard setup complete!"
+        ;;
+    client)
+        check_dependencies
+        install_bin
+        install_hook
+        install_caelestia
+        echo "🎉 k4-task-dashboard client setup complete!"
+        ;;
+    server)
+        check_dependencies
+        install_bin
+        install_service
+        echo "🎉 k4-task-dashboard server setup complete!"
         ;;
     bin)
         install_bin

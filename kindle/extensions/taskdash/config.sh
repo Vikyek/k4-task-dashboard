@@ -1,7 +1,7 @@
 # TaskDash configuration for Kindle 4 (FW 4.1.x)
 
-# Host running `render_dashboard.py --serve`
-HOST_IP="10.197.155.244"
+# Host running `render_dashboard.py --serve` (MG314 Raspberry Pi)
+HOST_IP="192.168.48.137"
 HOST_PORT="8765"
 DASH_URL="http://${HOST_IP}:${HOST_PORT}/dashboard.png"
 
