@@ -92,8 +92,36 @@ cmd_render() {
         if command -v task >/dev/null 2>&1; then
             task rc.hooks=off rc.verbose=nothing sync >/dev/null 2>&1 || true
         fi
+        local timew_qs=""
+        if command -v timew >/dev/null 2>&1; then
+            timew_qs="$(/usr/bin/python3 - <<'PY'
+import json, subprocess, urllib.parse, datetime as dt
+try:
+    res = subprocess.run(["timew", "export", ":day"], capture_output=True, text=True, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        intervals = json.loads(res.stdout)
+        now = dt.datetime.now().astimezone()
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_s = 0; active = False; lbl = ""; act_s = 0
+        for it in intervals:
+            s_raw = it.get('start', ''); e_raw = it.get('end')
+            if not s_raw: continue
+            s_dt = dt.datetime.strptime(s_raw.rstrip('Z'), '%Y%m%dT%H%M%S').replace(tzinfo=dt.timezone.utc).astimezone()
+            e_dt = dt.datetime.strptime(e_raw.rstrip('Z'), '%Y%m%dT%H%M%S').replace(tzinfo=dt.timezone.utc).astimezone() if e_raw else None
+            eff_e = now if e_dt is None else e_dt
+            eff_s = max(s_dt, day_start)
+            if eff_e > eff_s: today_s += int((eff_e - eff_s).total_seconds())
+            if e_dt is None:
+                active = True; act_s = max(0, int((now - s_dt).total_seconds()))
+                tags = it.get('tags') or []; lbl = str(tags[0]) if tags else 'tracking'
+        print("?" + urllib.parse.urlencode({'today_seconds': today_s, 'timew_active': '1' if active else '0', 'active_label': lbl, 'active_seconds': act_s}))
+except Exception:
+    pass
+PY
+)"
+        fi
         if is_active; then
-            curl -s -f --max-time 5 "${BASE_URL}/render" >/dev/null 2>&1 || true
+            curl -s -f --max-time 5 "${BASE_URL}/render${timew_qs}" >/dev/null 2>&1 || true
         else
             ssh -o ConnectTimeout=3 "$SSH_HOST" "python3 ~/Projects/k4-task-dashboard/host/render_dashboard.py --quiet" 2>/dev/null || true
         fi
@@ -287,6 +315,70 @@ cmd_status() {
     if is_remote; then
         local remote_json=""
         if remote_json="$(curl -s -f --max-time 1.5 "${BASE_URL}/status" 2>/dev/null)" && [[ -n "$remote_json" ]]; then
+            # Sync & overlay local Timewarrior status if local Timewarrior exists
+            if command -v timew >/dev/null 2>&1; then
+                remote_json="$(/usr/bin/python3 - "$remote_json" "$BASE_URL" <<'PY'
+import json, sys, subprocess, urllib.request, urllib.parse, datetime as dt
+data = json.loads(sys.argv[1])
+base_url = sys.argv[2]
+try:
+    res = subprocess.run(["timew", "export", ":day"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1.2, check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        intervals = json.loads(res.stdout)
+    else:
+        intervals = []
+    now = dt.datetime.now().astimezone()
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_sec = 0
+    active = False
+    active_lbl = ""
+    active_sec = 0
+    for item in intervals:
+        s_raw = item.get("start", "")
+        e_raw = item.get("end")
+        if not s_raw: continue
+        s_dt = dt.datetime.strptime(s_raw.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc).astimezone()
+        e_dt = dt.datetime.strptime(e_raw.rstrip("Z"), "%Y%m%dT%H%M%S").replace(tzinfo=dt.timezone.utc).astimezone() if e_raw else None
+        eff_end = now if e_dt is None else e_dt
+        eff_start = max(s_dt, day_start)
+        if eff_end > eff_start:
+            today_sec += int((eff_end - eff_start).total_seconds())
+        if e_dt is None:
+            active = True
+            active_sec = max(0, int((now - s_dt).total_seconds()))
+            tags = item.get("tags") or []
+            active_lbl = str(tags[0]) if tags else "tracking"
+
+    def fmt_dur(secs):
+        hours = secs // 3600
+        mins = (secs % 3600) // 60
+        if hours > 0: return f"{hours}h {mins:02d}m"
+        return f"{mins}m"
+
+    today_str = fmt_dur(today_sec)
+    if active:
+        lbl = active_lbl[:25] + "..." if len(active_lbl) > 28 else active_lbl
+        data["timew_active"] = f"Tracking: {lbl} ({fmt_dur(active_sec)}) · Today {today_str}"
+    else:
+        data["timew_active"] = f"Idle · Today {today_str}"
+
+    # Push to remote server cache if remote timew is unavailable or changed
+    params = urllib.parse.urlencode({
+        "today_seconds": today_sec,
+        "active": "1" if active else "0",
+        "active_label": active_lbl,
+        "active_seconds": active_sec,
+    })
+    try:
+        urllib.request.urlopen(f"{base_url}/timew?{params}", timeout=0.8)
+    except Exception:
+        pass
+except Exception:
+    pass
+print(json.dumps(data, ensure_ascii=False))
+PY
+)"
+            fi
             if [[ "$json_mode" == "1" ]]; then
                 echo "$remote_json"
                 return 0

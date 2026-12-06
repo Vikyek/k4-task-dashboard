@@ -199,7 +199,26 @@ def format_duration(total_seconds: int) -> str:
 def get_timew_summary(now: dt.datetime) -> dict[str, Any]:
     """Return today's tracked Timewarrior seconds and active interval info, if initialized."""
     cfg_dir = Path("~/.config/timewarrior").expanduser()
+    cache_path = STATE_PATH.parent / "timew_remote.json"
+
     if not cfg_dir.exists():
+        if cache_path.exists():
+            try:
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+                ts = float(data.get("ts", 0))
+                cache_dt = dt.datetime.fromtimestamp(ts).astimezone()
+                if cache_dt.date() == now.date():
+                    act = bool(data.get("active", False))
+                    elapsed = max(0, int((now - cache_dt).total_seconds())) if act else 0
+                    return {
+                        "available": True,
+                        "today_seconds": int(data.get("today_seconds", 0)) + elapsed,
+                        "active": act,
+                        "active_label": str(data.get("active_label", "")),
+                        "active_seconds": int(data.get("active_seconds", 0)) + elapsed,
+                    }
+            except Exception:
+                pass
         return {"available": False, "today_seconds": 0, "active": False, "active_label": "", "active_seconds": 0}
 
     try:
@@ -840,14 +859,36 @@ def main() -> int:
                 sys.executable,
                 "-c",
                 (
-                    "import time, subprocess, sys, urllib.request; "
+                    "import time, subprocess, sys, urllib.request, urllib.parse, json, datetime as dt; "
                     "time.sleep(0.15); "
                     "subprocess.run(['task', 'rc.hooks=off', 'rc.verbose=nothing', 'sync'], check=False); "
+                    "timew_qs = ''; "
                     "try:\\n"
-                    "    urllib.request.urlopen('http://{remote_host}/render', timeout=2)\\n"
+                    "    tres = subprocess.run(['timew', 'export', ':day'], capture_output=True, text=True, check=False);\\n"
+                    "    if tres.returncode == 0 and tres.stdout.strip():\\n"
+                    "        intervals = json.loads(tres.stdout);\\n"
+                    "        now = dt.datetime.now().astimezone();\\n"
+                    "        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0);\\n"
+                    "        today_s = 0; active = False; lbl = ''; act_s = 0;\\n"
+                    "        for it in intervals:\\n"
+                    "            s_raw = it.get('start', ''); e_raw = it.get('end');\\n"
+                    "            if not s_raw: continue;\\n"
+                    "            s_dt = dt.datetime.strptime(s_raw.rstrip('Z'), '%Y%m%dT%H%M%S').replace(tzinfo=dt.timezone.utc).astimezone();\\n"
+                    "            e_dt = dt.datetime.strptime(e_raw.rstrip('Z'), '%Y%m%dT%H%M%S').replace(tzinfo=dt.timezone.utc).astimezone() if e_raw else None;\\n"
+                    "            eff_e = now if e_dt is None else e_dt;\\n"
+                    "            eff_s = max(s_dt, day_start);\\n"
+                    "            if eff_e > eff_s: today_s += int((eff_e - eff_s).total_seconds());\\n"
+                    "            if e_dt is None:\\n"
+                    "                active = True; act_s = max(0, int((now - s_dt).total_seconds()));\\n"
+                    "                tags = it.get('tags') or []; lbl = str(tags[0]) if tags else 'tracking';\\n"
+                    "        timew_qs = '?' + urllib.parse.urlencode({{'today_seconds': today_s, 'timew_active': '1' if active else '0', 'active_label': lbl, 'active_seconds': act_s}});\\n"
+                    "except Exception:\\n"
+                    "    pass\\n"
+                    "try:\\n"
+                    "    urllib.request.urlopen(f'http://{remote_host}/render' + timew_qs, timeout=2)\\n"
                     "except Exception:\\n"
                     "    try:\\n"
-                    "        urllib.request.urlopen('http://192.168.48.137:8765/render', timeout=2)\\n"
+                    "        urllib.request.urlopen(f'http://192.168.48.137:8765/render' + timew_qs, timeout=2)\\n"
                     "    except Exception:\\n"
                     "        subprocess.run([sys.executable, {str(renderer_path)!r}, "
                     "'--output', {str(output_path)!r}, '--quiet'], check=False)"
@@ -937,6 +978,38 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
         params = urllib.parse.parse_qs(parsed.query)
+
+        # Check and persist remote Timewarrior telemetry if passed
+        timew_updated = False
+        if "today_seconds" in params or "timew_active" in params:
+            try:
+                today_s = (params.get("today_seconds") or ["0"])[0]
+                active_s = (params.get("timew_active") or params.get("active") or ["0"])[0]
+                label_s = (params.get("active_label") or params.get("timew_label") or [""])[0]
+                active_dur_s = (params.get("active_seconds") or ["0"])[0]
+                cache_path = STATE_PATH.parent / "timew_remote.json"
+                cache_data = {
+                    "ts": time.time(),
+                    "today_seconds": int(today_s or 0),
+                    "active": active_s in ("1", "true", "True"),
+                    "active_label": label_s or "",
+                    "active_seconds": int(active_dur_s or 0),
+                }
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(json.dumps(cache_data), encoding="utf-8")
+                timew_updated = True
+            except Exception:
+                pass
+
+        if path in ("/timew", "/api/timew"):
+            if timew_updated:
+                with self.render_lock:
+                    render_dashboard(self.output_path, quiet=True, auto_sync=False)
+                    self.last_render_ts[0] = time.monotonic()
+            cache_path = STATE_PATH.parent / "timew_remote.json"
+            cached = json.loads(cache_path.read_text(encoding="utf-8")) if cache_path.exists() else {}
+            self._send_json(200, {"status": "ok", "timew": cached})
+            return
 
         if path == "/health":
             self._send_json(200, {"status": "ok", "rotation": get_rotation()})
