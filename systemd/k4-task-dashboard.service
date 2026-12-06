@@ -1,0 +1,12 @@
+[Unit]
+Description=Kindle 4 Taskwarrior Dashboard HTTP Server
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/Projects/k4-task-dashboard/host/render_dashboard.py --serve --port 8765
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

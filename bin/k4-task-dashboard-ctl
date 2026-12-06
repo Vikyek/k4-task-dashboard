@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.0.0"
+SERVICE="k4-task-dashboard.service"
+REAL_BIN="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(cd "$(dirname "$REAL_BIN")/.." && pwd)"
+if [[ ! -f "${REPO_ROOT}/host/render_dashboard.py" ]]; then
+    REPO_ROOT="${K4_DASHBOARD_DIR:-${HOME}/Projects/k4-task-dashboard}"
+fi
+HOST_DIR="${REPO_ROOT}/host"
+RENDERER="${HOST_DIR}/render_dashboard.py"
+DASHBOARD_PNG="${REPO_ROOT}/dashboard.png"
+PORT=8765
+ICON="accessories-ebook-reader"
+
+is_active() {
+    systemctl --user is-active --quiet "$SERVICE"
+}
+
+notify() {
+    local summary="$1"
+    local body="$2"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "Kindle 4 TaskDash" -i "$ICON" "$summary" "$body" || true
+    fi
+}
+
+render_quiet() {
+    /usr/bin/python3 "$RENDERER" --output "$DASHBOARD_PNG" --quiet
+}
+
+cmd_on() {
+    systemctl --user start "$SERVICE"
+    notify "Kindle 4 TaskDash Started" "Serving dashboard on port ${PORT}"
+}
+
+cmd_off() {
+    systemctl --user stop "$SERVICE"
+    notify "Kindle 4 TaskDash Stopped" "HTTP server stopped"
+}
+
+cmd_toggle() {
+    if is_active; then
+        cmd_off
+    else
+        cmd_on
+    fi
+}
+
+cmd_render() {
+    render_quiet
+    notify "Kindle 4 TaskDash Rendered" "Updated dashboard.png"
+}
+
+cmd_rotate() {
+    local deg="${1:-cycle}"
+    case "$deg" in
+        0|90|180|270|cycle) ;;
+        *)
+            echo "Invalid rotation: $deg (expected 0, 90, 180, 270, or cycle)" >&2
+            exit 2
+            ;;
+    esac
+    /usr/bin/python3 "$RENDERER" --rotate "$deg" --output "$DASHBOARD_PNG" --quiet
+    local cur
+    cur="$(/usr/bin/python3 "$RENDERER" --get-rotation)"
+    notify "Kindle 4 Orientation" "Rotated dashboard to ${cur}°"
+}
+
+cmd_preview() {
+    if [[ ! -f "$DASHBOARD_PNG" ]]; then
+        render_quiet
+    fi
+    if command -v xdg-open >/dev/null 2>&1; then
+        nohup xdg-open "$DASHBOARD_PNG" >/dev/null 2>&1 &
+    elif command -v swayimg >/dev/null 2>&1; then
+        nohup swayimg "$DASHBOARD_PNG" >/dev/null 2>&1 &
+    else
+        echo "No image viewer found for $DASHBOARD_PNG" >&2
+        exit 1
+    fi
+}
+
+cmd_add() {
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: $(basename "$0") add \"<task description and modifiers>\"" >&2
+        exit 2
+    fi
+    /usr/bin/python3 - "$@" <<'PY'
+import shlex, subprocess, sys
+args = sys.argv[1:]
+tokens = shlex.split(args[0]) if len(args) == 1 else args
+if not tokens:
+    raise SystemExit(2)
+res = subprocess.run(["task", "add", *tokens], check=False)
+raise SystemExit(res.returncode)
+PY
+    render_quiet
+    notify "Task Added" "$*"
+}
+
+cmd_done() {
+    local id="${1:-}"
+    if [[ -z "$id" ]]; then
+        echo "Usage: $(basename "$0") done <id>" >&2
+        exit 2
+    fi
+    task rc.confirmation=off "$id" done
+    render_quiet
+    notify "Task Completed" "Marked task #${id} done"
+}
+
+cmd_start_task() {
+    local id="${1:-}"
+    if [[ -z "$id" ]]; then
+        echo "Usage: $(basename "$0") start-task <id>" >&2
+        exit 2
+    fi
+    task "$id" start
+    render_quiet
+    notify "Timer Started" "Tracking task #${id}"
+}
+
+cmd_stop_task() {
+    local id="${1:-}"
+    if [[ -z "$id" ]]; then
+        echo "Usage: $(basename "$0") stop-task <id>" >&2
+        exit 2
+    fi
+    task "$id" stop
+    render_quiet
+    notify "Timer Stopped" "Paused task #${id}"
+}
+
+cmd_tui() {
+    if command -v kitty >/dev/null 2>&1; then
+        nohup kitty --class taskwarrior-tui --title "Taskwarrior TUI" -e taskwarrior-tui >/dev/null 2>&1 &
+    elif command -v foot >/dev/null 2>&1; then
+        nohup foot --app-id taskwarrior-tui --title "Taskwarrior TUI" -e taskwarrior-tui >/dev/null 2>&1 &
+    else
+        echo "No supported terminal (kitty/foot) found" >&2
+        exit 1
+    fi
+}
+
+cmd_quick_add() {
+    local input=""
+    if command -v fuzzel >/dev/null 2>&1; then
+        input="$(fuzzel --prompt-only="Add Task > " --placeholder="desc  priority:H  proj:name  due:tomorrow  +tag" --width=68 2>/dev/null || true)"
+    elif command -v zenity >/dev/null 2>&1; then
+        input="$(zenity --entry --title="Quick Add Task" --text="Enter task (supports priority:H, proj:name, due:tomorrow, +tag):" --width=540 2>/dev/null || true)"
+    elif command -v kitty >/dev/null 2>&1; then
+        kitty --class taskwarrior-quickadd --title "Quick Add Task" -e bash -lc 'read -rp "Task> " line && [ -n "$line" ] && k4-task-dashboard-ctl add "$line"'
+        return 0
+    else
+        echo "No quick-add prompt tool (fuzzel/zenity/kitty) found" >&2
+        exit 1
+    fi
+
+    if [[ -n "${input// }" ]]; then
+        cmd_add "$input"
+    fi
+}
+
+cmd_bugwarrior_pull() {
+    local bw_bin="bugwarrior"
+    if ! command -v "$bw_bin" >/dev/null 2>&1; then
+        bw_bin="/home/v/.local/bin/bugwarrior"
+    fi
+    if [[ ! -x "$bw_bin" ]]; then
+        echo "bugwarrior binary not found" >&2
+        exit 1
+    fi
+    if ! grep -qE '^\s*\[general\]' /home/v/.config/bugwarrior/bugwarriorrc 2>/dev/null; then
+        echo "Configure targets in ~/.config/bugwarrior/bugwarriorrc before pulling." >&2
+        exit 1
+    fi
+    "$bw_bin" pull
+    render_quiet
+}
+
+cmd_status() {
+    local active="false"
+    local state="stopped"
+    if is_active; then
+        active="true"
+        state="running"
+    fi
+
+    local json_mode="0"
+    if [[ "${1:-}" == "--json" ]]; then
+        json_mode="1"
+    fi
+
+    /usr/bin/python3 - "$HOST_DIR" "$DASHBOARD_PNG" "$PORT" "$active" "$state" "$json_mode" <<'PY'
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+host_dir, png_path, port_s, active_s, state, json_mode = sys.argv[1:7]
+sys.path.insert(0, host_dir)
+import render_dashboard as rd  # noqa: E402
+
+now = dt.datetime.now().astimezone()
+rotation = rd.get_rotation()
+
+png = Path(png_path)
+rendered_at = dt.datetime.fromtimestamp(png.stat().st_mtime).strftime("%H:%M") if png.exists() else "never"
+
+try:
+    pending = rd.run_task_export(["status:pending"])
+except Exception:
+    pending = []
+
+pending.sort(key=lambda t: (-float(t.get("urgency", 0.0)), int(t.get("id") or 999999)))
+
+timew_info = rd.get_timew_summary(now)
+today_str = rd.format_duration(int(timew_info.get("today_seconds", 0)))
+if not timew_info.get("available"):
+    timew_label = "Timewarrior unavailable"
+elif timew_info.get("active"):
+    act_dur = rd.format_duration(int(timew_info.get("active_seconds", 0)))
+    lbl = str(timew_info.get("active_label", "tracking"))
+    if len(lbl) > 28:
+        lbl = lbl[:25].rstrip() + "..."
+    timew_label = f"Tracking: {lbl} ({act_dur}) · Today {today_str}"
+else:
+    timew_label = f"Idle · Today {today_str}"
+
+top_tasks = []
+for t in pending[:6]:
+    due_dt = rd.parse_tw_timestamp(t.get("due"))
+    due_label, is_overdue, _ = rd.format_due(due_dt, now)
+    top_tasks.append({
+        "id": int(t.get("id") or 0),
+        "description": str(t.get("description", "")).strip(),
+        "project": str(t.get("project") or ""),
+        "priority": str(t.get("priority") or ""),
+        "active": "start" in t,
+        "urgency": round(float(t.get("urgency", 0.0)), 1),
+        "due": due_label or "",
+        "overdue": bool(is_overdue),
+    })
+
+if json_mode == "1":
+    payload = {
+        "active": active_s == "true",
+        "state": state,
+        "port": int(port_s),
+        "pending": len(pending),
+        "renderedAt": rendered_at,
+        "rotation": rotation,
+        "timew_active": timew_label,
+        "top_tasks": top_tasks,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+else:
+    print(f"Service: {state} (port {port_s})")
+    print(f"Rotation: {rotation}°")
+    print(f"Pending tasks: {len(pending)}")
+    print(f"Timewarrior: {timew_label}")
+    print(f"Last render: {rendered_at}")
+PY
+}
+
+cmd_version() {
+    echo "k4-task-dashboard-ctl ${VERSION}"
+}
+
+cmd_help() {
+    cat <<EOF
+k4-task-dashboard-ctl ${VERSION}
+Kindle 4 Taskwarrior Dashboard host controller and CLI utility.
+
+Usage: $(basename "$0") <command> [arguments]
+
+Commands:
+  status [--json]          Display dashboard service, sync status, and task stats
+  toggle                   Toggle the systemd background HTTP service
+  on | start               Start the systemd background HTTP service
+  off | stop               Stop the systemd background HTTP service
+  render                   Regenerate dashboard.png immediately
+  rotate [0|90|180|270|cycle] Set or cycle dashboard orientation
+  preview                  Render (if needed) and open dashboard.png in desktop viewer
+  add <task string>        Add a Taskwarrior task and refresh dashboard
+  done <id>                Mark task as completed and refresh dashboard
+  start-task <id>          Start tracking task in Taskwarrior and refresh dashboard
+  stop-task <id>           Stop tracking task in Taskwarrior and refresh dashboard
+  quick-add                Interactive modal/fuzzel/zenity task creation prompt
+  tui                      Launch Taskwarrior TUI terminal
+  bugwarrior-pull          Run bugwarrior pull and re-render dashboard
+  -v, --version, version   Show version information
+  -h, --help, help         Show this help message
+EOF
+}
+
+case "${1:-status}" in
+    -h|--help|help) cmd_help ;;
+    -v|--version|version) cmd_version ;;
+    toggle) cmd_toggle ;;
+    on|start) cmd_on ;;
+    off|stop) cmd_off ;;
+    render) cmd_render ;;
+    rotate) cmd_rotate "${2:-cycle}" ;;
+    preview) cmd_preview ;;
+    add) shift; cmd_add "$@" ;;
+    done) cmd_done "${2:-}" ;;
+    start-task) cmd_start_task "${2:-}" ;;
+    stop-task) cmd_stop_task "${2:-}" ;;
+    tui) cmd_tui ;;
+    quick-add) cmd_quick_add ;;
+    bugwarrior-pull) cmd_bugwarrior_pull ;;
+    status) cmd_status "${2:-}" ;;
+    *)
+        cmd_help >&2
+        exit 2
+        ;;
+esac

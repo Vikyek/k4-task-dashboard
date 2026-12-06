@@ -1,0 +1,90 @@
+{
+  "items": [
+    {
+      "name": "TaskDash (Taskwarrior)",
+      "priority": 1,
+      "items": [
+        {
+          "name": "Update Dashboard Now",
+          "priority": 1,
+          "action": "bin/sync_dash.sh",
+          "params": "now",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Preview Dashboard Fullscreen",
+          "priority": 2,
+          "action": "bin/sync_dash.sh",
+          "params": "preview",
+          "exitmenu": false,
+          "refresh": false
+        },
+        {
+          "name": "Rotate Dashboard (Cycle 0/90/180/270)",
+          "priority": 3,
+          "action": "bin/sync_dash.sh",
+          "params": "rotate cycle",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Rotate: Portrait (0°)",
+          "priority": 4,
+          "action": "bin/sync_dash.sh",
+          "params": "rotate 0",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Rotate: Landscape (90°)",
+          "priority": 5,
+          "action": "bin/sync_dash.sh",
+          "params": "rotate 90",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Rotate: Landscape Flipped (270°)",
+          "priority": 6,
+          "action": "bin/sync_dash.sh",
+          "params": "rotate 270",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Rotate: Portrait Upside-Down (180°)",
+          "priority": 7,
+          "action": "bin/sync_dash.sh",
+          "params": "rotate 180",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Enable Periodic Screensaver Sync",
+          "priority": 8,
+          "action": "bin/sync_dash.sh",
+          "params": "enable_cron",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Disable Periodic Screensaver Sync",
+          "priority": 9,
+          "action": "bin/sync_dash.sh",
+          "params": "disable_cron",
+          "exitmenu": false,
+          "refresh": true
+        },
+        {
+          "name": "Enter Stand / Desk Mode (RTC Loop)",
+          "priority": 10,
+          "action": "bin/sync_dash.sh",
+          "params": "desk_mode",
+          "exitmenu": true,
+          "refresh": false
+        }
+      ]
+    }
+  ]
+}

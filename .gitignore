@@ -1,0 +1,17 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Runtime output files
+/dashboard.png
+*.tmp
+*.tmp.*
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
