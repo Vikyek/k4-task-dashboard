@@ -261,7 +261,13 @@ cmd_stop_task() {
 
 cmd_tui() {
     if command -v kitty >/dev/null 2>&1; then
-        nohup kitty --class taskwarrior-tui --title "Taskwarrior TUI" -e taskwarrior-tui >/dev/null 2>&1 &
+        nohup kitty --class taskwarrior-tui --title "Taskwarrior TUI" \
+            -o color3=#fcee0a -o color11=#fcee0a \
+            -o color6=#00f0ff -o color14=#00f0ff \
+            -o color5=#ff007f -o color13=#ff007f \
+            -o color2=#00ff66 -o color10=#00ff66 \
+            -o background=#0a0a0f -o foreground=#ffffff \
+            -e taskwarrior-tui >/dev/null 2>&1 &
     elif command -v foot >/dev/null 2>&1; then
         nohup foot --app-id taskwarrior-tui --title "Taskwarrior TUI" -e taskwarrior-tui >/dev/null 2>&1 &
     else
@@ -277,7 +283,13 @@ cmd_quick_add() {
     elif command -v zenity >/dev/null 2>&1; then
         input="$(zenity --entry --title="Quick Add Task" --text="Enter task (supports priority:H, proj:name, due:tomorrow, +tag):" --width=540 2>/dev/null || true)"
     elif command -v kitty >/dev/null 2>&1; then
-        kitty --class taskwarrior-quickadd --title "Quick Add Task" -e bash -lc 'read -rp "Task> " line && [ -n "$line" ] && k4-task-dashboard-ctl add "$line"'
+        kitty --class taskwarrior-quickadd --title "Quick Add Task" \
+            -o color3=#fcee0a -o color11=#fcee0a \
+            -o color6=#00f0ff -o color14=#00f0ff \
+            -o color5=#ff007f -o color13=#ff007f \
+            -o color2=#00ff66 -o color10=#00ff66 \
+            -o background=#0a0a0f -o foreground=#ffffff \
+            -e bash -lc 'read -rp "Task> " line && [ -n "$line" ] && k4-task-dashboard-ctl add "$line"'
         return 0
     else
         echo "No quick-add prompt tool (fuzzel/zenity/kitty) found" >&2
